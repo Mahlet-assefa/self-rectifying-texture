@@ -2,7 +2,6 @@ import numpy as np
 import cv2
 import matplotlib.pyplot as plt
 import os
-import scipy.ndimage as ndimage
 
 # we computed the autocorellation to get the 6 points on both the deformed and original image.
 def compute_autocorrelation(patch):
@@ -15,8 +14,12 @@ def compute_autocorrelation(patch):
 
 def extract_peaks(autocorr, ref_peaks, min_dist=8):
     cy, cx = autocorr.shape[0] // 2, autocorr.shape[1] // 2
-    
-    local_max = ndimage.maximum_filter(autocorr, size=min_dist) == autocorr
+
+    kernel_size = max(1, int(min_dist))
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+    kernel = np.ones((kernel_size, kernel_size), dtype=np.float32)
+    local_max = cv2.dilate(autocorr.astype(np.float32), kernel) == autocorr
     threshold = autocorr.max() * 0.15
     peaks_mask = local_max & (autocorr > threshold)
     

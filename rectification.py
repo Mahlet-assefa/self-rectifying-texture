@@ -1,16 +1,291 @@
 import os
-import sys
+import heapq
 
-import numpy as np
-import scipy . sparse as sp
-import scipy . sparse . linalg as spla
-from scipy.spatial import Delaunay
 import cv2
 import matplotlib.pyplot as plt
+import numpy as np
+from scipy.interpolate import griddata
 
 from FEM import estimate_inverse_deformation
 from autocorelation import compute_autocorrelation
-from phase_corellation import phase_correlation
+
+
+def detect_unlabeled_peaks(autocorr, min_dist=8, threshold_ratio=0.15, max_peaks=6):
+    cy, cx = autocorr.shape[0] // 2, autocorr.shape[1] // 2
+
+    kernel_size = max(1, int(min_dist))
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+    kernel = np.ones((kernel_size, kernel_size), dtype=np.float32)
+    local_max = cv2.dilate(autocorr.astype(np.float32), kernel) == autocorr
+    threshold = autocorr.max() * threshold_ratio
+    peaks_mask = local_max & (autocorr > threshold)
+
+    y, x = np.where(peaks_mask)
+    if len(x) == 0:
+        return np.empty((0, 2), dtype=np.float32)
+
+    peak_scores = autocorr[y, x]
+    order = np.argsort(peak_scores)[::-1][:max_peaks]
+    coords = np.column_stack((x[order] - cx, y[order] - cy)).astype(np.float32)
+    return coords
+
+def order_peaks_circular(points):
+    points = np.asarray(points, dtype=np.float32)
+    if len(points) == 0:
+        return points
+
+    center = np.mean(points, axis=0)
+    angles = np.arctan2(points[:, 1] - center[1], points[:, 0] - center[0])
+    order = np.argsort(angles)
+    ordered = points[order]
+
+    start = np.lexsort((ordered[:, 1], ordered[:, 0]))[0]
+    return np.roll(ordered, -start, axis=0)
+
+
+def estimate_affine_from_ordered_peaks(reference_peaks, detected_peaks):
+    reference_peaks = np.asarray(reference_peaks, dtype=np.float32)
+    detected_peaks = np.asarray(detected_peaks, dtype=np.float32)
+
+    if len(reference_peaks) < 3 or len(detected_peaks) < 3:
+        return np.eye(2, dtype=np.float32)
+
+    if len(detected_peaks) != len(reference_peaks):
+        count = min(len(reference_peaks), len(detected_peaks))
+        reference_peaks = reference_peaks[:count]
+        detected_peaks = detected_peaks[:count]
+
+    try:
+        F, _, _, _ = np.linalg.lstsq(reference_peaks, detected_peaks, rcond=None)
+    except np.linalg.LinAlgError:
+        return np.eye(2, dtype=np.float32)
+
+    F = np.asarray(F, dtype=np.float32)
+    if F.shape != (2, 2):
+        return np.eye(2, dtype=np.float32)
+
+    try:
+        return np.linalg.inv(F)
+    except np.linalg.LinAlgError:
+        return np.eye(2, dtype=np.float32)
+
+
+def build_candidate_matrices(reference_peaks, detected_peaks):
+    reference_ordered = order_peaks_circular(reference_peaks)
+    detected_ordered = order_peaks_circular(detected_peaks)
+
+    if len(reference_ordered) != 6 or len(detected_ordered) != 6:
+        return [np.eye(2, dtype=np.float32) for _ in range(6)]
+
+    candidates = []
+    for shift in range(6):
+        rotated = np.roll(detected_ordered, -shift, axis=0)
+        candidates.append(estimate_affine_from_ordered_peaks(reference_ordered, rotated))
+    return candidates
+
+
+def candidate_matrix_cost(candidate_set_a, candidate_set_b):
+    best_cost = float("inf")
+    best_pair = (0, 0)
+
+    for i, matrix_a in enumerate(candidate_set_a):
+        for j, matrix_b in enumerate(candidate_set_b):
+            cost = np.linalg.norm(matrix_a - matrix_b, ord="fro")
+            if cost < best_cost:
+                best_cost = cost
+                best_pair = (i, j)
+
+    return best_cost, best_pair
+
+
+def build_triangle_adjacency(triangles):
+    edge_to_triangle = {}
+    adjacency = [[] for _ in range(len(triangles))]
+
+    for triangle_index, triangle in enumerate(triangles):
+        edges = [
+            tuple(sorted((triangle[0], triangle[1]))),
+            tuple(sorted((triangle[1], triangle[2]))),
+            tuple(sorted((triangle[2], triangle[0]))),
+        ]
+
+        for edge in edges:
+            other_triangle = edge_to_triangle.get(edge)
+            if other_triangle is None:
+                edge_to_triangle[edge] = triangle_index
+                continue
+            adjacency[triangle_index].append(other_triangle)
+            adjacency[other_triangle].append(triangle_index)
+
+    return adjacency
+
+
+def propagate_candidate_matrices(candidate_sets, adjacency):
+    triangle_count = len(candidate_sets)
+    selected_indices = np.full(triangle_count, -1, dtype=np.int32)
+    selected_matrices = [None] * triangle_count
+    visited = np.zeros(triangle_count, dtype=bool)
+    heap = []
+
+    def choose_seed_candidate(candidate_set):
+        identity = np.eye(2, dtype=np.float32)
+        errors = [np.linalg.norm(candidate - identity, ord="fro") for candidate in candidate_set]
+        return int(np.argmin(errors))
+
+    def push_frontier_edges(triangle_index):
+        for neighbor_index in adjacency[triangle_index]:
+            if visited[neighbor_index]:
+                continue
+            edge_cost, pair = candidate_matrix_cost(candidate_sets[triangle_index], candidate_sets[neighbor_index])
+            heapq.heappush(heap, (edge_cost, triangle_index, neighbor_index, pair[0], pair[1]))
+
+    seed_index = 0
+    seed_candidate = choose_seed_candidate(candidate_sets[seed_index])
+    selected_indices[seed_index] = seed_candidate
+    selected_matrices[seed_index] = candidate_sets[seed_index][seed_candidate]
+    visited[seed_index] = True
+    push_frontier_edges(seed_index)
+
+    while heap and not np.all(visited):
+        _, parent_index, child_index, _, child_candidate_from_cost = heapq.heappop(heap)
+        if visited[child_index]:
+            continue
+
+        parent_matrix = selected_matrices[parent_index]
+        if parent_matrix is None:
+            continue
+
+        candidate_errors = [np.linalg.norm(candidate - parent_matrix, ord="fro") for candidate in candidate_sets[child_index]]
+        selected_candidate = int(np.argmin(candidate_errors))
+        if 0 <= child_candidate_from_cost < len(candidate_sets[child_index]):
+            greedy_error = candidate_errors[selected_candidate]
+            cost_error = candidate_errors[child_candidate_from_cost]
+            if cost_error <= greedy_error:
+                selected_candidate = child_candidate_from_cost
+
+        selected_indices[child_index] = selected_candidate
+        selected_matrices[child_index] = candidate_sets[child_index][selected_candidate]
+        visited[child_index] = True
+        push_frontier_edges(child_index)
+
+    for triangle_index in range(triangle_count):
+        if selected_matrices[triangle_index] is None:
+            selected_indices[triangle_index] = 0
+            selected_matrices[triangle_index] = candidate_sets[triangle_index][0]
+
+    return np.asarray(selected_matrices, dtype=np.float32)
+
+
+def build_regular_grid_triangles(grid_res):
+    triangles = []
+    for row in range(grid_res - 1):
+        for col in range(grid_res - 1):
+            top_left = row * grid_res + col
+            top_right = top_left + 1
+            bottom_left = (row + 1) * grid_res + col
+            bottom_right = bottom_left + 1
+            triangles.append([top_left, top_right, bottom_left])
+            triangles.append([top_right, bottom_right, bottom_left])
+    return np.asarray(triangles, dtype=np.int32)
+
+
+def dense_map_from_grid_vertices(vertices, phi_inv, image_size, grid_res):
+    x_grid = phi_inv[:, 0].reshape(grid_res, grid_res).astype(np.float32)
+    y_grid = phi_inv[:, 1].reshape(grid_res, grid_res).astype(np.float32)
+    dense_x = cv2.resize(x_grid, (image_size, image_size), interpolation=cv2.INTER_LINEAR)
+    dense_y = cv2.resize(y_grid, (image_size, image_size), interpolation=cv2.INTER_LINEAR)
+    return dense_x.astype(np.float32), dense_y.astype(np.float32)
+
+
+def warp_triangle(src_img, dst_img, src_tri, dst_tri):
+    src_tri = np.asarray(src_tri, dtype=np.float32)
+    dst_tri = np.asarray(dst_tri, dtype=np.float32)
+
+    src_rect = cv2.boundingRect(src_tri)
+    dst_rect = cv2.boundingRect(dst_tri)
+
+    if src_rect[2] <= 0 or src_rect[3] <= 0 or dst_rect[2] <= 0 or dst_rect[3] <= 0:
+        return
+
+    src_tri_rect = []
+    dst_tri_rect = []
+
+    for i in range(3):
+        src_tri_rect.append((src_tri[i][0] - src_rect[0], src_tri[i][1] - src_rect[1]))
+        dst_tri_rect.append((dst_tri[i][0] - dst_rect[0], dst_tri[i][1] - dst_rect[1]))
+
+    src_patch = src_img[src_rect[1]:src_rect[1] + src_rect[3], src_rect[0]:src_rect[0] + src_rect[2]]
+    if src_patch.size == 0:
+        return
+
+    warp_mat = cv2.getAffineTransform(np.float32(src_tri_rect), np.float32(dst_tri_rect))
+    warped_patch = cv2.warpAffine(
+        src_patch,
+        warp_mat,
+        (dst_rect[2], dst_rect[3]),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+
+    x0 = max(dst_rect[0], 0)
+    y0 = max(dst_rect[1], 0)
+    x1 = min(dst_rect[0] + dst_rect[2], dst_img.shape[1])
+    y1 = min(dst_rect[1] + dst_rect[3], dst_img.shape[0])
+
+    if x0 >= x1 or y0 >= y1:
+        return
+
+    mask = np.zeros((dst_rect[3], dst_rect[2]), dtype=np.float32)
+    dst_tri_int = np.array(
+        [
+            (int(dst_tri[i][0] - dst_rect[0]), int(dst_tri[i][1] - dst_rect[1]))
+            for i in range(3)
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillConvexPoly(mask, dst_tri_int, 1.0, 16, 0)
+
+    mask = mask[(y0 - dst_rect[1]) : (y1 - dst_rect[1]), (x0 - dst_rect[0]) : (x1 - dst_rect[0])]
+    warped_patch = warped_patch[(y0 - dst_rect[1]) : (y1 - dst_rect[1]), (x0 - dst_rect[0]) : (x1 - dst_rect[0])]
+
+    if mask.size == 0 or warped_patch.size == 0:
+        return
+
+    dst_region = dst_img[y0:y1, x0:x1]
+    if dst_region.shape != mask.shape:
+        return
+
+    dst_region *= (1.0 - mask)
+    dst_region += warped_patch * mask
+    dst_img[y0:y1, x0:x1] = dst_region
+
+# --- 5. Robust Non-Linear Spatial Mapping ---
+def rectify_robust(deformed_img, vertices, phi_inv, image_size):
+    # Target grid points (0 to 511)
+    grid_y, grid_x = np.mgrid[0:image_size, 0:image_size].astype(np.float32)
+    
+    # Map phi_inv (source positions) onto the target grid points via bivariate cubic interpolation
+    dense_x = griddata(vertices, phi_inv[:, 0], (grid_x, grid_y), method='cubic')
+    dense_y = griddata(vertices, phi_inv[:, 1], (grid_x, grid_y), method='cubic')
+    
+    # Fill any edge NaN values (outside mesh convex hull) with nearest neighbor
+    nan_mask = np.isnan(dense_x) | np.isnan(dense_y)
+    if np.any(nan_mask):
+        dense_x_near = griddata(vertices, phi_inv[:, 0], (grid_x, grid_y), method='nearest')
+        dense_y_near = griddata(vertices, phi_inv[:, 1], (grid_x, grid_y), method='nearest')
+        dense_x[nan_mask] = dense_x_near[nan_mask]
+        dense_y[nan_mask] = dense_y_near[nan_mask]
+
+    # Perform backward remapping
+    rectified_img = cv2.remap(
+        deformed_img,
+        dense_x.astype(np.float32),
+        dense_y.astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101
+    )
+    return rectified_img
 
 def rectification():
     image_size = 512
@@ -22,33 +297,31 @@ def rectification():
         
     deformed_img = cv2.imread("results/deformed_texture.png", cv2.IMREAD_GRAYSCALE)
     deformed_img = deformed_img.astype(np.float32) / 255.0
-    u = (8, 16)
-    v = (16, -8)
-    
+
+    # Define as (x, y) explicitly
+    u = (16, 8)  
+    v = (-8, 16)
+
     ref_peaks = [
-        [u[1], u[0]],
-        [-u[1], -u[0]],
-        [v[1], v[0]],
-        [-v[1], -v[0]],
-        [u[1] - v[1], u[0] - v[0]],
-        [-u[1] + v[1], -u[0] + v[0]]
+        [u[0], u[1]],
+        [-u[0], -u[1]],
+        [v[0], v[1]],
+        [-v[0], -v[1]],
+        [u[0] - v[0], u[1] - v[1]],
+        [-u[0] + v[0], -u[1] + v[1]]
     ]
     
     # creating the mesh
-    grid_res = 16
+    grid_res = 32
     pad = patch_size // 2
     x_coords = np.linspace(0, image_size - 1, grid_res)
     y_coords = np.linspace(0, image_size - 1, grid_res)
     X, Y = np.meshgrid(x_coords, y_coords)
     vertices = np.column_stack((X.ravel(), Y.ravel()))
-    
-    tri = Delaunay(vertices)
-    triangles = tri.simplices
-    
-    # Compute Target Gradients (B_eval) 
-    num_triangles = triangles.shape[0]
-    B_eval = np.zeros((num_triangles, 2, 2))
-    
+
+    triangles = build_regular_grid_triangles(grid_res)
+
+    candidate_sets = []
     for k, element in enumerate(triangles):
         # 1. Find the center of the triangle in the deformed domain
         centroid = np.mean(vertices[element], axis=0)
@@ -64,167 +337,43 @@ def rectification():
 
         # 3. Compute local autocorrelation
         ac_map = compute_autocorrelation(patch)
-        acy, acx = ac_map.shape[0] // 2, ac_map.shape[1] // 2
-        
-        # 4. Extract candidates using local windows to find true maximum peaks
-        search_radius = 6
-        candidate_pool = []
-        for px, py in ref_peaks:
-            target_x = int(acx + px)
-            target_y = int(acy + py)
-            
-            y_min = max(0, target_y - search_radius)
-            y_max = min(ac_map.shape[0], target_y + search_radius + 1)
-            x_min = max(0, target_x - search_radius)
-            x_max = min(ac_map.shape[1], target_x + search_radius + 1)
-            
-            neighborhood = ac_map[y_min:y_max, x_min:x_max]
-            loc_y, loc_x = np.unravel_index(np.argmax(neighborhood), neighborhood.shape)
-            
-            global_x = x_min + loc_x - acx
-            global_y = y_min + loc_y - acy
-            candidate_pool.append([global_x, global_y])
+        detected_peaks = detect_unlabeled_peaks(ac_map)
 
-        # 5. Force strict 1-to-1 peak mapping assignment to prevent coordinate crossover
-        detected_peaks = []
-        assigned_indices = set()
-        
-        for px, py in ref_peaks:
-            ref_vec = np.array([px, py])
-            best_dist = float('inf')
-            best_match = [px, py]
-            best_idx = -1
-            
-            for idx, cand in enumerate(candidate_pool):
-                if idx in assigned_indices:
-                    continue
-                dist = np.linalg.norm(np.array(cand) - ref_vec)
-                if dist < best_dist:
-                    best_dist = dist
-                    best_match = cand
-                    best_idx = idx
-                    
-            if best_idx != -1:
-                assigned_indices.add(best_idx)
-                detected_peaks.append(best_match)
-            else:
-                detected_peaks.append([px, py])
-        
-        # 6. Perform the linear least-squares matrix inversion
-        P = np.array(ref_peaks).T
-        Q = np.array(detected_peaks).T
-        
-        F, _, _, _ = np.linalg.lstsq(P.T, Q.T, rcond=None)
-        F = F.T
-        
-        try:
-            B_eval[k] = np.linalg.inv(F)
-        except np.linalg.LinAlgError:
-            B_eval[k] = np.eye(2)
+        # Build the six cyclic candidate matrices for this triangle.
+        candidate_sets.append(build_candidate_matrices(ref_peaks, detected_peaks))
+
+    adjacency = build_triangle_adjacency(triangles)
+    B_eval = propagate_candidate_matrices(candidate_sets, adjacency)
+
     # This solves the global Poisson system K * phi_inv = b
     phi_inv = estimate_inverse_deformation(vertices, triangles, B_eval)
-    
-    # Calculate the geometric centers of both meshes
+
+    # Shift the integrated field before rectification so the texture is centered
+    # on the output grid instead of being clipped by the original frame.
     vertices_center = np.mean(vertices, axis=0)
     phi_inv_center = np.mean(phi_inv, axis=0)
-    
-    # Shift the integrated field so its center aligns perfectly with the mesh domain
     phi_inv[:, 0] += (vertices_center[0] - phi_inv_center[0])
     phi_inv[:, 1] += (vertices_center[1] - phi_inv_center[1])
 
-    # --- 5. Reconstruct / Rectify the image using OpenCV ---
-    # Interpolate z vertex coordinates across every single pixel
-    map_x = np.zeros((image_size, image_size), dtype=np.float32)
-    map_y = np.zeros((image_size, image_size), dtype=np.float32)
-    
-    # Dense mesh coordinates to interpolate onto
-    grid_y, grid_x = np.mgrid[0:image_size, 0:image_size]
-    
-    # Interpolate z solved sparse coordinates (phi_inv) to create dense maps
-    from scipy.interpolate import griddata
-    map_x = griddata(vertices, phi_inv[:, 0], (grid_x, grid_y), method='linear').astype(np.float32)
-    map_y = griddata(vertices, phi_inv[:, 1], (grid_x, grid_y), method='linear').astype(np.float32)
-    
-    # Fill in any boundary NaN coordinates from interpolation using nearest neighbor
-    nan_mask = np.isnan(map_x) | np.isnan(map_y)
-    if np.any(nan_mask):
-        map_x_near = griddata(vertices, phi_inv[:, 0], (grid_x, grid_y), method='nearest')
-        map_y_near = griddata(vertices, phi_inv[:, 1], (grid_x, grid_y), method='nearest')
-        map_x[nan_mask] = map_x_near[nan_mask]
-        map_y[nan_mask] = map_y_near[nan_mask]
-    def finding_C_wiz_phase_corelation(img1, img2):
-        # Force img2 to match the exact dimensions of img1 (512x512)
-        if img1.shape != img2.shape:
-            img2 = cv2.resize(img2, (img1.shape[1], img1.shape[0]), interpolation=cv2.INTER_LINEAR)
-            
-        # Now run your phase correlation safely
-        r_map = phase_correlation(img1, img2)
-        h, w = r_map.shape
-        
-        max_idx = np.argmax(r_map)
-        peak_y, peak_x = np.unravel_index(max_idx, r_map.shape)
-        
-        dy = peak_y - (h // 2)
-        dx = peak_x - (w // 2)
-        
-        return dx, dy
+    # Rectify on an expanded canvas sized to the inverse deformation extent.
+    min_x, min_y = np.min(phi_inv, axis=0)
+    max_x, max_y = np.max(phi_inv, axis=0)
+    pad_margin = 20
+    out_w = int(np.ceil(max_x - min_x)) + 2 * pad_margin
+    out_h = int(np.ceil(max_y - min_y)) + 2 * pad_margin
+    grid_y, grid_x = np.mgrid[0:out_h, 0:out_w].astype(np.float32)
+    src_x_grid = grid_x + (min_x - pad_margin)
+    src_y_grid = grid_y + (min_y - pad_margin)
 
-    # Warp the deformed image back using our calculated maps
-    rectified_img = cv2.remap(deformed_img, map_x, map_y, cv2.INTER_LINEAR)
-
-    fig, axes = plt.subplots(1, 2, figsize=(12, 6))
-    # Pass your template image as img1, and the cropped rectified image as img2
-    original_img = cv2.imread("results/original_img.png", cv2.IMREAD_GRAYSCALE)
-    original_img = original_img.astype(np.float32) / 255.0
-
-    dx, dy = finding_C_wiz_phase_corelation(original_img, rectified_img)
-    print(f"Translation Vector (+C) found -> dx: {dx}, dy: {dy}")
-
-    translation_matrix = np.float32([[1, 0, dx], [0, 1, dy]])
-
-    # 3. Warp the image to shift the pixels into perfect alignment
-    aligned_rectified_img = cv2.warpAffine(
-        rectified_img, 
-        translation_matrix, 
-        (original_img.shape[1], original_img.shape[0])
+    rectified_img = cv2.remap(
+        deformed_img,
+        src_x_grid.astype(np.float32),
+        src_y_grid.astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
     )
 
-    print(f"Image aligned perfectly using C -> Shifted by X: {dx}, Y: {dy}")
-
-    def evaluate_cross_corelation(aligned_rect_img, template_img):
-        # 1. Ensure both images are the same size
-        if aligned_rect_img.shape != template_img.shape:
-            aligned_rect_img = cv2.resize(aligned_rect_img, (template_img.shape[1], template_img.shape[0]))
-            
-        h, w = aligned_rect_img.shape
-        cy, cx = h // 2, w // 2
-        
-        # 2. Extract a central 256x256 window to check the core alignment quality
-        half_size = 128
-        rect_patch = aligned_rect_img[cy - half_size : cy + half_size, cx - half_size : cx + half_size]
-        template_patch = template_img[cy - half_size : cy + half_size, cx - half_size : cx + half_size]
-        
-        # Ensure standard types
-        rect_patch = rect_patch.astype(np.float32)
-        template_patch = template_patch.astype(np.float32)
-        
-        # 3. Calculate Cross-Correlation Matrix
-        cc_matrix = cv2.matchTemplate(rect_patch, template_patch, cv2.TM_CCOEFF_NORMED)
-        
-        # 4. Extract peak correlation value
-        _, max_ncc_score, _, _ = cv2.minMaxLoc(cc_matrix)
-        
-    
-        print("\n" + "="*45)
-        print("error calculation ")
-        print("="*45)
-        print(f" Peak Cross-Correlation Similarity Score : {max_ncc_score:.4f}")
-        
-        
-        return max_ncc_score
-    cc_score = evaluate_cross_corelation(aligned_rectified_img, original_img)
-
-
+    fig, axes = plt.subplots(1, 2, figsize=(12, 6))
     axes[0].imshow(deformed_img, cmap='gray')
     axes[0].set_title("Deformed Image")
     axes[0].axis('off')
